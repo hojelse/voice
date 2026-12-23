@@ -3,12 +3,13 @@
 A web page that records the pitch of your voice live, like a seismograph. It runs entirely in the browser: no audio leaves the device.
 
 - The pen line is your pitch as measured, about 190 times a second, over the last 6 seconds. Nothing is smoothed or snapped to a note.
-- The ruler has marks every 10 or 20 cents (100 cents is one semitone), from C1 to C7. The chart scrolls to follow your voice.
+- The ruler has marks every 10 or 20 cents (100 cents is one semitone), from C1 to C7.
+- Drag the chart up or down to move it. When your voice is off the chart, a bar along that edge and an arrow with the note show where it is.
 - The strip at the bottom is the sound wave itself, in step with the pitch.
 - The figures at the top give the nearest note, the distance to it, and the frequency.
 - Pick a scale and key to show lines for only those notes.
-- Choose how much fits on the chart, from half an octave to three. It starts at 1½ octaves and remembers your choice.
-- Stop freezes the chart.
+- Choose how much fits on the chart, from half an octave to three. It starts at 1½ octaves and remembers your choice, and where you dragged it.
+- Stop, then drag sideways to look back through the whole recording. It is kept until you press Start again or leave the page.
 
 Notes are tuned to A4 = 440 Hz.
 
