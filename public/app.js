@@ -17,10 +17,11 @@ const pitchClass = (note) => ((note % 12) + 12) % 12;
 
 // --- Recording ---
 // Each hop leaves one pitch and the reach of the sound wave. The whole recording is
-// kept until the next one starts; an hour takes about 8 MB.
+// kept until the next one starts; an hour takes about 11 MB.
 
 let hopSeconds = 1 / 187.5; // time between readings
 let pitches; // MIDI numbers, NaN where there is no pitch
+let blocks; // the closest note to each pitch, NaN where there is no pitch
 let highs; // highest and lowest sample, -1 to 1
 let lows;
 let count = 0; // hops recorded so far
@@ -36,18 +37,23 @@ function newRecording(sampleRate) {
   const { read, hop, window } = createPitchReader(sampleRate);
   hopSeconds = hop / sampleRate;
   pitches = new Float32Array(8192);
+  blocks = new Float32Array(8192);
   highs = new Float32Array(8192);
   lows = new Float32Array(8192);
   count = scrolledTo = glide = 0;
   const samples = new Float32Array(window);
+  let note = NaN;
   const record = (block) => {
     samples.copyWithin(0, hop);
     samples.set(block, window - hop);
     const hz = read(samples);
     if (count === pitches.length) {
-      [pitches, highs, lows] = [pitches, highs, lows].map((array) => longer(array, count * 2));
+      [pitches, blocks, highs, lows] = [pitches, blocks, highs, lows].map((array) => longer(array, count * 2));
     }
     pitches[count] = hz === null ? NaN : hzToMidi(hz);
+    // Stay on a note until the pitch is clearly past halfway, or the blocks would flicker there.
+    if (!Number.isNaN(pitches[count]) && !(Math.abs(pitches[count] - note) < 0.6)) note = Math.round(pitches[count]);
+    blocks[count] = hz === null ? NaN : note;
     highs[count] = Math.max(...block);
     lows[count] = Math.min(...block);
     count++;
@@ -217,6 +223,27 @@ function draw() {
     pen.font = `${Math.max(9, nameSize)}px ${FONT}`;
     pen.fillText(names[pitchClass(note)] + octaveOf(note), width - 8, y(note));
   }
+
+  // Under the line, a block for the closest note, as in a MIDI editor.
+  pen.globalAlpha = 0.2;
+  pen.beginPath();
+  let from = -1; // where the current block starts
+  let until = -1; // its latest reading
+  const closeBlock = (to) => {
+    const left = x(from) - hopSeconds * speed;
+    pen.roundRect(left, y(blocks[from]) - step / 2 + 1, x(to) - left, step - 2, Math.min(3, (x(to) - left) / 2));
+  };
+  for (let hop = first; hop < end; hop++) {
+    if (Number.isNaN(blocks[hop])) continue;
+    const joined = from >= 0 && (hop - until) * hopSeconds <= MAX_GAP;
+    if (!joined || blocks[hop] !== blocks[from]) {
+      if (from >= 0) closeBlock(joined ? hop - 1 : until);
+      from = hop;
+    }
+    until = hop;
+  }
+  if (from >= 0) closeBlock(until);
+  pen.fill();
 
   // The pen line, exactly as measured: every reading, joined to the one before it.
   pen.globalAlpha = 1;
