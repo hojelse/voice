@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101113">
+<title>Voice</title>
+<meta name="description" content="A live strip chart of the pitch of your voice.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+
+<canvas id="chart" role="img" aria-label="A moving chart of your pitch, with the sound wave below it"></canvas>
+<p id="error" role="alert"></p>
+<footer>
+  <select id="scale" aria-label="Scale"></select>
+  <select id="key" aria-label="Key" hidden></select>
+  <button id="mic">Start</button>
+</footer>
