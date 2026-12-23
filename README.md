@@ -3,7 +3,8 @@
 A web page that records the pitch of your voice live, like a seismograph. It runs entirely in the browser: no audio leaves the device.
 
 - The pen line is your pitch as measured, about 190 times a second, over the last 6 seconds. Nothing is smoothed or snapped to a note.
-- The blocks behind the line show the closest note, as in a MIDI editor.
+- The blocks behind the line show the closest note, as in a MIDI editor. They reach 20 cents either way, so the line stays inside while you are in tune.
+- A block is green in tune, and turns amber and then red towards the next note. Its color averages out vibrato.
 - The ruler has marks every 10 or 20 cents (100 cents is one semitone), from C1 to C7.
 - Drag the chart up or down to move it. When your voice is off the chart, a bar along that edge and an arrow with the note show where it is.
 - The strip at the bottom is the sound wave itself, in step with the pitch.

@@ -4,6 +4,9 @@ import { SCALES, hzToMidi, midiToHz, noteNames, octaveOf, scaleNotes } from './n
 const $ = (id) => document.getElementById(id);
 const SECONDS = 6; // what fits across the chart
 const MAX_GAP = 0.05; // seconds without a reading before the line breaks
+const IN_TUNE = 0.2; // semitones from the closest note that still count as in tune
+const STEADY = 0.18; // seconds of voice behind a block's color: one swing of vibrato
+const SHORTEST_BLOCK = 0.1; // seconds; anything briefer is a slide between notes
 const LOWEST = 24; // C1
 const HIGHEST = 96; // C7
 
@@ -17,11 +20,12 @@ const pitchClass = (note) => ((note % 12) + 12) % 12;
 
 // --- Recording ---
 // Each hop leaves one pitch and the reach of the sound wave. The whole recording is
-// kept until the next one starts; an hour takes about 11 MB.
+// kept until the next one starts; an hour takes about 14 MB.
 
 let hopSeconds = 1 / 187.5; // time between readings
 let pitches; // MIDI numbers, NaN where there is no pitch
 let blocks; // the closest note to each pitch, NaN where there is no pitch
+let offs; // semitones from that note, averaged so that vibrato evens out
 let highs; // highest and lowest sample, -1 to 1
 let lows;
 let count = 0; // hops recorded so far
@@ -38,6 +42,7 @@ function newRecording(sampleRate) {
   hopSeconds = hop / sampleRate;
   pitches = new Float32Array(8192);
   blocks = new Float32Array(8192);
+  offs = new Float32Array(8192);
   highs = new Float32Array(8192);
   lows = new Float32Array(8192);
   count = scrolledTo = glide = 0;
@@ -48,17 +53,30 @@ function newRecording(sampleRate) {
     samples.set(block, window - hop);
     const hz = read(samples);
     if (count === pitches.length) {
-      [pitches, blocks, highs, lows] = [pitches, blocks, highs, lows].map((array) => longer(array, count * 2));
+      [pitches, blocks, offs, highs, lows] = [pitches, blocks, offs, highs, lows].map((array) => longer(array, count * 2));
     }
     pitches[count] = hz === null ? NaN : hzToMidi(hz);
     // Stay on a note until the pitch is clearly past halfway, or the blocks would flicker there.
     if (!Number.isNaN(pitches[count]) && !(Math.abs(pitches[count] - note) < 0.6)) note = Math.round(pitches[count]);
     blocks[count] = hz === null ? NaN : note;
+    offs[count] = averageOff(count);
     highs[count] = Math.max(...block);
     lows[count] = Math.min(...block);
     count++;
   };
   return { hop, record };
+}
+
+function averageOff(hop) {
+  let sum = 0;
+  let readings = 0;
+  for (let i = hop; i >= 0 && (hop - i) * hopSeconds < STEADY; i--) {
+    if (Number.isNaN(blocks[i])) continue;
+    if (blocks[i] !== blocks[hop]) break;
+    sum += pitches[i] - blocks[i];
+    readings++;
+  }
+  return readings ? sum / readings : NaN;
 }
 
 // The middle one of the readings in the 60 ms before a hop, or null without a voice.
@@ -153,8 +171,22 @@ let height = 0;
 let waveHeight = 0; // px for the sound wave at the bottom
 let span = 18; // semitones on screen
 let ink = '';
+let blockColors = []; // from in tune to halfway to the next note
 let reading = null; // the pitch shown in figures
 let readingTime = 0;
+
+// The colors of a tuner: green in tune, through amber, to red halfway to the next note.
+function mixBlockColors() {
+  const style = getComputedStyle(canvas);
+  const [good, near, off] = [style.borderTopColor, style.borderRightColor, style.borderBottomColor]
+    .map((color) => color.match(/[\d.]+/g).map(Number));
+  const mix = (a, b, part) => `rgb(${[0, 1, 2].map((c) => Math.round(a[c] + (b[c] - a[c]) * part)).join(', ')})`;
+  blockColors = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (i < 4 ? mix(good, near, i / 4) : mix(near, off, (i - 4) / 4)));
+}
+function blockColor(off) {
+  const part = (Math.abs(off) - IN_TUNE) / (0.5 - IN_TUNE);
+  return blockColors[Math.round(Math.max(0, Math.min(1, part)) * 8)];
+}
 
 const semitoneHeight = () => (height - waveHeight - HEADER) / span;
 
@@ -224,16 +256,20 @@ function draw() {
     pen.fillText(names[pitchClass(note)] + octaveOf(note), width - 8, y(note));
   }
 
-  // Under the line, a block for the closest note, as in a MIDI editor.
-  pen.globalAlpha = 0.2;
-  pen.beginPath();
+  // Under the line, a block for the closest note, as in a MIDI editor. It is as tall as
+  // "in tune" is wide, and its color follows how close the voice is.
+  pen.save();
+  const shapes = new Path2D();
   let from = -1; // where the current block starts
   let until = -1; // its latest reading
   const closeBlock = (to) => {
-    const left = x(from) - hopSeconds * speed;
-    pen.roundRect(left, y(blocks[from]) - step / 2 + 1, x(to) - left, step - 2, Math.min(3, (x(to) - left) / 2));
+    if ((to - from) * hopSeconds < SHORTEST_BLOCK) return;
+    const tall = step * IN_TUNE * 2;
+    shapes.roundRect(x(from), y(blocks[from]) - tall / 2, x(to) - x(from), tall, Math.min(5, tall / 2));
   };
-  for (let hop = first; hop < end; hop++) {
+  // Start a second early, so that a block's left end is not redrawn at the edge.
+  const early = Math.max(0, first - Math.round(1 / hopSeconds));
+  for (let hop = early; hop < end; hop++) {
     if (Number.isNaN(blocks[hop])) continue;
     const joined = from >= 0 && (hop - until) * hopSeconds <= MAX_GAP;
     if (!joined || blocks[hop] !== blocks[from]) {
@@ -243,7 +279,15 @@ function draw() {
     until = hop;
   }
   if (from >= 0) closeBlock(until);
-  pen.fill();
+  pen.clip(shapes);
+  pen.globalAlpha = 1;
+  for (let hop = first; hop < end; hop++) {
+    if (Number.isNaN(blocks[hop])) continue;
+    // Wide enough to reach the next reading; the next one paints over the rest.
+    pen.fillStyle = blockColor(offs[hop]);
+    pen.fillRect(x(hop), y(blocks[hop]) - step / 2, MAX_GAP * speed, step);
+  }
+  pen.restore();
 
   // The pen line, exactly as measured: every reading, joined to the one before it.
   pen.globalAlpha = 1;
@@ -329,6 +373,7 @@ function resize() {
   height = canvas.clientHeight;
   waveHeight = Math.max(48, Math.min(110, height * 0.16));
   ink = getComputedStyle(canvas).color;
+  mixBlockColors();
   canvas.width = Math.round(width * ratio);
   canvas.height = Math.round(height * ratio);
   pen.setTransform(ratio, 0, 0, ratio, 0, 0);
