@@ -1,9 +1,9 @@
-import { WINDOW, createPitchReader } from './pitch.js';
+import { createPitchReader } from './pitch.js';
 import { SCALES, hzToMidi, midiToHz, noteNames, octaveOf, scaleNotes } from './notes.js';
 
 const $ = (id) => document.getElementById(id);
-const HOP = 256; // samples between readings, about 5 ms
 const SECONDS = 6; // length of the chart
+const MAX_GAP = 0.05; // seconds without a reading before the line breaks
 const LOWEST = 24; // C1
 const HIGHEST = 96; // C7
 
@@ -18,30 +18,31 @@ const pitchClass = (note) => ((note % 12) + 12) % 12;
 // --- Recording ---
 // Each hop leaves one pitch and the reach of the sound wave, in arrays that wrap around.
 
-let hopSeconds = HOP / 48000;
+let hopSeconds = 1 / 187.5; // time between readings
 let pitches = new Float32Array(0); // MIDI numbers, NaN where there is no pitch
 let highs = new Float32Array(0); // highest and lowest sample, -1 to 1
 let lows = new Float32Array(0);
 let count = 0; // hops recorded so far
 
 function newRecording(sampleRate) {
-  hopSeconds = HOP / sampleRate;
+  const { read, hop, window } = createPitchReader(sampleRate);
+  hopSeconds = hop / sampleRate;
   const length = Math.ceil(SECONDS / hopSeconds) + 1;
   pitches = new Float32Array(length).fill(NaN);
   highs = new Float32Array(length);
   lows = new Float32Array(length);
   count = 0;
-  const samples = new Float32Array(WINDOW);
-  const read = createPitchReader(sampleRate);
-  return (block) => {
-    samples.copyWithin(0, HOP);
-    samples.set(block, WINDOW - HOP);
+  const samples = new Float32Array(window);
+  const record = (block) => {
+    samples.copyWithin(0, hop);
+    samples.set(block, window - hop);
     const hz = read(samples);
     pitches[count % length] = hz === null ? NaN : hzToMidi(hz);
     highs[count % length] = Math.max(...block);
     lows[count % length] = Math.min(...block);
     count++;
   };
+  return { hop, record };
 }
 
 // The middle one of the readings in the last 60 ms, or null without a voice.
@@ -80,8 +81,8 @@ async function start() {
       context.audioWorklet.addModule('recorder.js'),
     ]);
     await context.resume();
-    const recorder = new AudioWorkletNode(context, 'recorder', { processorOptions: { hop: HOP } });
-    const record = newRecording(context.sampleRate);
+    const { hop, record } = newRecording(context.sampleRate);
+    const recorder = new AudioWorkletNode(context, 'recorder', { processorOptions: { hop } });
     recorder.port.onmessage = ({ data }) => { if (mic?.context === context) record(data); };
     const source = context.createMediaStreamSource(stream);
     // The recorder's output is silent; browsers only run what leads to the speakers.
@@ -138,7 +139,7 @@ const FONT = 'ui-monospace, Menlo, Consolas, monospace';
 let width = 0;
 let height = 0;
 let waveHeight = 0; // px for the sound wave at the bottom
-let span = 12; // semitones on screen
+let span = 18; // semitones on screen
 let ink = '';
 let reading = null; // the pitch shown in figures
 let readingTime = 0;
@@ -179,14 +180,17 @@ function draw() {
   pen.rect(0, HEADER, width, bottom - HEADER);
   pen.clip();
 
-  // A line per note, and a ruler with a mark every 10 cents.
+  // A line per note, and a ruler with marks every 10 or 20 cents.
   pen.textBaseline = 'middle';
   pen.textAlign = 'right';
+  // Fewer marks and smaller names as more notes share the height.
+  const marks = step >= 40 ? [-4, -3, -2, -1, 0, 1, 2, 3, 4, 5] : step >= 20 ? [-4, -2, 0, 2, 4] : [0];
+  const nameSize = Math.min(13, step * 0.95);
   for (let note = Math.floor(center - span / 2 - 1); note <= Math.ceil(center + span / 2 + 1); note++) {
     const chosen = notes.has(pitchClass(note));
     pen.globalAlpha = 0.35;
     pen.beginPath();
-    for (let tenth = -4; tenth <= 5; tenth++) {
+    for (const tenth of marks) {
       const at = y(note + tenth / 10);
       line(right, at, right + (tenth === 0 ? 14 : tenth === 5 ? 9 : 5), at);
     }
@@ -196,15 +200,16 @@ function draw() {
     pen.beginPath();
     line(0, y(note), right, y(note));
     pen.stroke();
+    if (nameSize < 9 && pitchClass(note) !== 0) continue;
     pen.globalAlpha = 0.75;
-    pen.font = `13px ${FONT}`;
+    pen.font = `${Math.max(9, nameSize)}px ${FONT}`;
     pen.fillText(names[pitchClass(note)] + octaveOf(note), width - 8, y(note));
   }
 
   // The pen line, exactly as measured: every reading, joined to the one before it.
   pen.globalAlpha = 1;
   pen.lineWidth = 1.75;
-  pen.lineJoin = 'round';
+  pen.lineJoin = pen.lineCap = 'round';
   pen.beginPath();
   let last = -Infinity;
   let lastPitch = 0;
@@ -212,14 +217,15 @@ function draw() {
     const pitch = pitches[hop % pitches.length];
     if (Number.isNaN(pitch)) continue;
     // No line through a pause or a leap: nothing was measured in between.
-    if ((hop - last) * hopSeconds > 0.04 || Math.abs(pitch - lastPitch) > 1) pen.moveTo(x(hop), y(pitch));
-    else pen.lineTo(x(hop), y(pitch));
+    // A reading on its own still leaves a dot.
+    if ((hop - last) * hopSeconds > MAX_GAP || Math.abs(pitch - lastPitch) > 1) pen.moveTo(x(hop), y(pitch));
+    pen.lineTo(x(hop), y(pitch));
     last = hop;
     lastPitch = pitch;
   }
   pen.stroke();
   // The needle, from the pen to the ruler.
-  if (mic && (count - last) * hopSeconds < 0.04) {
+  if (mic && (count - last) * hopSeconds < MAX_GAP) {
     pen.beginPath();
     line(right, y(lastPitch), right + 20, y(lastPitch));
     pen.lineWidth = 3;
@@ -265,7 +271,6 @@ function resize() {
   width = canvas.clientWidth;
   height = canvas.clientHeight;
   waveHeight = Math.max(48, Math.min(110, height * 0.16));
-  span = Math.max(6, Math.min(14, (height - waveHeight - HEADER) / 44));
   ink = getComputedStyle(canvas).color;
   canvas.width = Math.round(width * ratio);
   canvas.height = Math.round(height * ratio);
@@ -290,8 +295,25 @@ function pickScale() {
 for (const [id, { name }] of Object.entries(SCALES)) $('scale').add(new Option(name, id));
 for (let key = 0; key < 12; key++) $('key').add(new Option('', key));
 
+function pickRange() {
+  span = Number($('range').value);
+  try { localStorage.setItem('range', span); } catch { /* storage unavailable */ }
+  draw();
+}
+
+for (const [semitones, name] of [[6, '½ octave'], [12, '1 octave'], [18, '1½ octaves'], [24, '2 octaves'], [36, '3 octaves']]) {
+  $('range').add(new Option(name, semitones));
+}
+$('range').value = '18';
+try {
+  const saved = localStorage.getItem('range');
+  if ([...$('range').options].some((option) => option.value === saved)) $('range').value = saved;
+} catch { /* storage unavailable */ }
+
 $('mic').addEventListener('click', () => (mic ? stop() : start()));
 $('scale').addEventListener('change', pickScale);
 $('key').addEventListener('change', pickScale);
+$('range').addEventListener('change', pickRange);
 
 pickScale();
+pickRange();

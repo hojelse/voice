@@ -1,11 +1,12 @@
 // Pitch detection with the McLeod method: find the lag at which the signal best
-// matches itself. The search runs on a signal reduced 4x, and only the winning
+// matches itself. The search runs on a signal reduced 2x or 4x, and only the winning
 // lag is measured at full rate, so a frame costs well under a millisecond.
 
 const MIN_HZ = 30; // just below C1
 const MAX_HZ = 2200; // just above C7
-const MIN_LEVEL = 0.002; // quieter than this is silence
-const REDUCE = 4;
+const MIN_LEVEL = 0.001; // quieter than this is silence
+const SHORT_MIN_HZ = 90; // lower notes need the long window to be sure
+const SHORT_SECONDS = 0.021; // least sound to measure a pitch on
 
 // How well x[from..] matches itself `lag` samples later: 1 is perfect.
 function match(x, from, lag) {
@@ -26,22 +27,27 @@ function peakOffset(left, middle, right) {
   return curve < 0 ? (left - right) / (2 * curve) : 0;
 }
 
-// The best lag close to a guess, and how well it matches.
-function refine(x, from, guess, shortest) {
+// The best lag close to a guess, and how well it matches, both read between the samples.
+function refine(x, from, guess, reach, shortest) {
   let lag = guess;
   let top = -1;
-  for (let l = Math.max(shortest, guess - REDUCE); l <= guess + REDUCE; l++) {
+  for (let l = Math.max(shortest, guess - reach); l <= guess + reach; l++) {
     const s = match(x, from, l);
     if (s > top) { top = s; lag = l; }
   }
-  return [lag, top];
+  if (top < 0) return [lag, top];
+  const left = match(x, from, lag - 1);
+  const right = match(x, from, lag + 1);
+  const offset = peakOffset(left, top, right);
+  if (Math.abs(offset) > 1) return [lag, top]; // a slope, not a peak
+  return [lag + offset, top - ((left - right) * offset) / 4];
 }
 
 // `clarity` is how well a period must repeat to count as a note, up to 1.
-function createDetector(sampleRate, size, clarity) {
-  const reduced = new Float32Array(Math.floor(size / REDUCE));
-  const minLag = Math.max(2, Math.floor(sampleRate / REDUCE / MAX_HZ));
-  const maxLag = Math.min(Math.ceil(sampleRate / REDUCE / MIN_HZ), Math.floor(reduced.length * 0.8));
+function createDetector(sampleRate, size, reduce, clarity) {
+  const reduced = new Float32Array(Math.floor(size / reduce));
+  const minLag = Math.max(2, Math.floor(sampleRate / reduce / MAX_HZ));
+  const maxLag = Math.min(Math.ceil(sampleRate / reduce / MIN_HZ), Math.floor(reduced.length * 0.8));
   const shortest = Math.floor(sampleRate / MAX_HZ);
   const scores = new Float32Array(maxLag + 2);
 
@@ -53,12 +59,12 @@ function createDetector(sampleRate, size, clarity) {
     let power = 0;
     for (let i = 0; i < reduced.length; i++) {
       let sum = 0;
-      for (let j = 0; j < REDUCE; j++) {
-        const s = samples[i * REDUCE + j] - mean;
+      for (let j = 0; j < reduce; j++) {
+        const s = samples[i * reduce + j] - mean;
         sum += s;
         power += s * s;
       }
-      reduced[i] = sum / REDUCE;
+      reduced[i] = sum / reduce;
     }
     if (Math.sqrt(power / size) < MIN_LEVEL) return null;
 
@@ -86,40 +92,42 @@ function createDetector(sampleRate, size, clarity) {
     if (!coarse) return null;
 
     // Measure at full rate, on the most recent samples only so quick changes show.
-    const guess = Math.round(coarse * REDUCE);
-    const from = Math.max(0, size - Math.max(1024, guess * 4));
-    let [lag, top] = refine(samples, from, guess, shortest);
+    const guess = Math.round(coarse * reduce);
+    const from = Math.max(0, size - Math.max(Math.round(sampleRate * SHORT_SECONDS), guess * 4));
+    let [lag, top] = refine(samples, from, guess, reduce, shortest);
     // Strong overtones can hide a high note in the reduced signal, which then reads
     // at a half, a third or less of its pitch. At full rate the true lag is just as good.
-    if (lag < 200) {
+    if (lag < sampleRate / 240) {
       for (const divisor of [6, 5, 4, 3, 2]) {
-        const [shorter, height] = refine(samples, from, Math.round(lag / divisor), shortest);
-        if (height >= top * 0.95) {
+        const [shorter, height] = refine(samples, from, Math.round(lag / divisor), reduce, shortest);
+        if (height >= top * (reduce === 2 ? 0.9 : 0.95)) {
           [lag, top] = [shorter, height];
           break;
         }
       }
     }
     if (top < clarity) return null;
-    const hz = sampleRate / (lag + peakOffset(match(samples, from, lag - 1), top, match(samples, from, lag + 1)));
+    const hz = sampleRate / lag;
     return hz >= MIN_HZ && hz <= MAX_HZ ? hz : null;
   };
 }
 
-export const WINDOW = 4096; // samples a reading needs
-const SHORT = 2048;
-const SHORT_MIN_HZ = 90; // lower notes need the long window to be sure
-
-// Call the result once for every new bit of sound, with the last WINDOW samples.
+// Call the result once for every new `hop` samples, with the last `window` samples.
+// Both are set in time, not samples: Bluetooth microphones often run at 16 or 24 kHz.
 // The short window answers most notes, and follows changes quickly. The long one is for
-// low or unclear notes; it is slower to run, so it only gets every fourth turn.
+// low or unclear notes; it is slower to run, so it only gets every second turn.
 export function createPitchReader(sampleRate) {
-  const short = createDetector(sampleRate, SHORT, 0.93);
-  const long = createDetector(sampleRate, WINDOW, 0.85);
+  const reduce = sampleRate < 32000 ? 2 : 4;
+  const hop = Math.round(sampleRate / 187.5); // about 5 ms
+  const half = Math.round((sampleRate * 0.0427) / reduce) * reduce;
+  const window = half * 2;
+  const short = createDetector(sampleRate, half, reduce, 0.93);
+  const long = createDetector(sampleRate, window, reduce, 0.8);
   let turn = 0;
-  return function read(samples) {
-    const hz = short(samples.subarray(WINDOW - SHORT));
+  function read(samples) {
+    const hz = short(samples.subarray(half));
     if (hz !== null && hz >= SHORT_MIN_HZ) return hz;
-    return turn++ % 4 === 0 ? long(samples) : null;
-  };
+    return turn++ % 2 === 0 ? long(samples) : null;
+  }
+  return { read, hop, window };
 }
